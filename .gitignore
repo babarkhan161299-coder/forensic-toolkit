@@ -224,3 +224,4 @@ __marimo__/
 *.img
 recovered_demo/
 *.truth.json
+carved_*/

@@ -11,6 +11,7 @@ import time
 from . import __version__, hashing, partitions
 from .fat32 import Fat32, FatError
 from . import evaluation, testimage
+from .carve import Carver, HANDLERS
 
 
 def cmd_hash(args):
@@ -139,6 +140,52 @@ def cmd_fat_recover(args):
     return 0
 
 
+def cmd_mkraw(args):
+    t = testimage.make_raw_image(args.out)
+    print(f"Created {args.out} ({os.path.getsize(args.out)} bytes) and {args.out}.truth.json")
+    print(f"Ground truth: {len(t['files'])} embedded files (contiguous, bi-fragmented, nested, decoy)")
+    return 0
+
+
+def cmd_carve(args):
+    offset, cs = args.offset, args.cluster_size
+    if args.fat:
+        fs, _ = _open_fat(args)
+        offset, cs = fs.offset + fs.data_start, fs.cluster_size
+        fs.close()
+    types = [t.strip().lower() for t in args.types.split(",")] if args.types else None
+    for t in types or []:
+        if t not in HANDLERS:
+            raise FatError(f"unknown type '{t}' (choose from {', '.join(HANDLERS)})")
+    carver = Carver(args.image, offset, cs, args.max_gap, types, use_bgc=not args.no_bgc)
+    t0 = time.perf_counter()
+    results = carver.carve()
+    dt = time.perf_counter() - t0
+    os.makedirs(args.out, exist_ok=True)
+    scanned = (os.path.getsize(args.image) - offset) / 1048576
+    print(f"Cluster size {cs}, data offset {offset}, BGC {'OFF' if args.no_bgc else 'ON'} (max gap {args.max_gap})")
+    print(f"{'#':>3} {'TYPE':5s} {'CLUSTER':>7s} {'SIZE':>8s} {'METHOD':10s} {'GAP':>4s} {'CANDIDATES':>10s} {'TIME':>7s}  SHA-256")
+    for i, r in enumerate(results, 1):
+        name = f"{i:03d}_{r.type.lower()}_c{r.start_cluster}.{r.ext}"
+        with open(os.path.join(args.out, name), "wb") as f:
+            f.write(r.data)
+        print(f"{i:>3} {r.type:5s} {r.start_cluster:>7d} {r.size:>8d} {r.method:10s} {r.gap:>4d} {r.candidates:>10d} {r.seconds:>6.2f}s  {r.sha256[:16]}")
+    st = carver.stats
+    print(f"\nHeaders found: {st['headers']}, carved: {len(results)} "
+          f"(contiguous {st['contiguous']}, BGC {st['bgc']}), not recoverable: {st['failed']}")
+    print(f"BGC candidates tested: {st['candidates']}, total time {dt:.2f} s, scanned {scanned:.1f} MB ({scanned/dt:.1f} MB/s)")
+    print(f"Files written to {args.out}")
+    if args.truth:
+        rows, s = evaluation.evaluate_carving(args.truth, results)
+        print("\nGround-truth evaluation:")
+        print(f"{'FILE':22s} {'SCENARIO':28s} {'RECOVERED':9s} METHOD")
+        for r in rows:
+            print(f"{r['path']:22s} {r['scenario']:28s} {'YES' if r['recovered'] else 'NO':9s} {r['method']}"
+                  + (f" (gap {r['gap']})" if r['gap'] else ""))
+        print(json.dumps(s, indent=2))
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="dftk", description="Digital Forensics Toolkit")
     p.add_argument("--version", action="version", version=f"dftk {__version__}")
@@ -162,6 +209,23 @@ def build_parser():
     pp = sub.add_parser("parts", help="analyse the partition table (MBR / GPT)")
     pp.add_argument("image")
     pp.set_defaults(func=cmd_parts)
+
+    mr = sub.add_parser("mkraw", help="create a raw test image (no file system) for carving")
+    mr.add_argument("out")
+    mr.set_defaults(func=cmd_mkraw)
+
+    cv = sub.add_parser("carve", help="file carving (header/footer + BGC for fragmented files)")
+    cv.add_argument("image")
+    cv.add_argument("--fat", action="store_true", help="take data offset and cluster size from the FAT32 volume")
+    cv.add_argument("--partition", type=int, default=None)
+    cv.add_argument("--offset", type=int, default=0, help="byte offset where cluster 0 of the data starts")
+    cv.add_argument("--cluster-size", type=int, default=512)
+    cv.add_argument("--max-gap", type=int, default=64, help="largest gap (in clusters) BGC will try")
+    cv.add_argument("--types", help="comma list: " + ",".join(HANDLERS))
+    cv.add_argument("--no-bgc", action="store_true", help="plain header/footer carving only")
+    cv.add_argument("--out", default="carved_files")
+    cv.add_argument("--truth", metavar="TRUTH.json")
+    cv.set_defaults(func=cmd_carve)
 
     fat = sub.add_parser("fat32", help="FAT32 analysis").add_subparsers(dest="fat_cmd", required=True)
     for name, fn, helptext in (("info", cmd_fat_info, "boot sector / FAT summary"),

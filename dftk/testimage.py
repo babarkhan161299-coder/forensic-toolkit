@@ -299,6 +299,16 @@ def synth_jpeg(seed, w, h):
     return buf.getvalue()
 
 
+def _filler(seed, nbytes):
+    """Deterministic random bytes that contain no JPEG end marker (so they cannot fake a footer)."""
+    import numpy as np
+    while True:
+        data = np.random.default_rng(seed).bytes(nbytes)
+        if b"\xff\xd9" not in data and data[:3] != b"\xff\xd8\xff":
+            return data
+        seed += 1000
+
+
 def make_demo_image(out_path, scheme="mbr"):
     """Create the demo image and out_path + '.truth.json'. Returns the truth dict."""
     b = Fat32ImageBuilder(scheme=scheme)
@@ -312,8 +322,12 @@ def make_demo_image(out_path, scheme="mbr"):
     b.create_file("photos/IMG_0003.JPG", j3, t(5), "deleted-then-overwritten")
     b.create_file("docs/Quarterly Report 2026.txt", ("Revenue grew 12 percent.\n" * 120).encode(), t(6))
     b.create_file("docs/secret_plan.txt", ("Meet at the harbour at midnight.\n" * 60).encode(), t(7), "deleted-intact")
+    # A fragmented file has a "gap": clusters in the middle that belong to some other file.
+    # Each gap is filled right away by a normal active file, so both files are bi-fragmented.
     b.create_file("photos/IMG_FRAG.JPG", synth_jpeg(4, 480, 360), t(8), "active-fragmented", gap=20)
+    b.create_file("docs/gap_filler_1.bin", _filler(11, 20 * 512), t(8), "active-gap-filler")
     b.create_file("photos/DEL_FRAG.JPG", synth_jpeg(5, 480, 360), t(9), "deleted-fragmented", gap=20)
+    b.create_file("docs/gap_filler_2.bin", _filler(12, 20 * 512), t(9), "active-gap-filler")
     # overwrite: delete IMG_0003, then a new file reuses the first 40% of its clusters
     b.delete_file("photos/IMG_0003.JPG")
     b.create_file("docs/new_notes.txt", b"N" * int(len(j3) * 0.4), t(10), "active-reuses-clusters")
@@ -324,6 +338,131 @@ def make_demo_image(out_path, scheme="mbr"):
         f.write(data)
     truth = {"image": out_path, "scheme": scheme, "partition_start_lba": b.part_start,
              "cluster_size": b.cs, "files": b.truth}
+    with open(out_path + ".truth.json", "w", encoding="utf-8") as f:
+        json.dump(truth, f, indent=2)
+    return truth
+
+
+# ---- raw carving test image (no file system, like the DFRWS challenge in the slides) ----
+def _synth_png(seed, w, h):
+    import numpy as np
+    from PIL import Image
+    rng = np.random.default_rng(seed)
+    x = np.broadcast_to(np.linspace(0, 255, w)[None, :, None], (h, w, 1))
+    y = np.broadcast_to(np.linspace(0, 255, h)[:, None, None], (h, w, 1))
+    arr = np.clip(np.concatenate([x, y, np.full((h, w, 1), 90)], axis=2) + rng.normal(0, 12, (h, w, 3)), 0, 255).astype("uint8")
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _synth_bmp(seed, w, h):
+    import numpy as np
+    from PIL import Image
+    rng = np.random.default_rng(seed)
+    arr = rng.integers(0, 256, (h, w, 3), dtype="uint8")
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, "BMP")
+    return buf.getvalue()
+
+
+def _synth_zip(seed, members, size):
+    import zipfile
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for i in range(members):
+            z.writestr(f"file_{i}.dat", rng.bytes(size))
+    return buf.getvalue()
+
+
+def _synth_pdf(seed, pages, flate=False):
+    """Small valid PDF with a classic xref table. Text is random hex so it does not compress to nothing."""
+    import numpy as np
+    import zlib as _z
+    rng = np.random.default_rng(seed)
+    text = b"".join(b"BT /F1 10 Tf 40 %d Td (%s) Tj ET\n" % (800 - (i % 60) * 12, rng.bytes(24).hex().encode())
+                    for i in range(pages * 60))
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>"]
+    if flate:
+        body = _z.compress(text)
+        objs.append(b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(body) + body + b"\nendstream")
+    else:
+        objs.append(b"<< /Length %d >>\nstream\n" % len(text) + text + b"endstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offs = []
+    for n, o in enumerate(objs, 1):
+        offs.append(len(out))
+        out += b"%d 0 obj\n" % n + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n" % (len(objs) + 1) + b"0000000000 65535 f \n"
+    for o in offs:
+        out += b"%010d 00000 n \n" % o
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def make_raw_image(out_path, seed=7, cluster_size=512, total_clusters=12000):
+    """Random data with embedded files: some contiguous, some bi-fragmented (gap filled with
+    random data, or with another whole file), plus a truncated decoy. Writes out_path and
+    out_path + '.truth.json'."""
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    cs = cluster_size
+    img = bytearray(rng.bytes(total_clusters * cs))
+    files = []
+    cursor = [20]
+
+    def write(first, data):
+        img[first * cs:first * cs + len(data)] = data
+
+    def add(name, kind, data, scenario, frags):
+        files.append({"path": name, "type": kind, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                      "state": "carvable", "scenario": scenario, "fragments": frags})
+
+    def contiguous(name, kind, data, at=None):
+        first = cursor[0] if at is None else at
+        n = -(-len(data) // cs)
+        write(first, data)
+        add(name, kind, data, "contiguous", [[first, n]])
+        if at is None:
+            cursor[0] += n + int(rng.integers(3, 40))
+        return first, n
+
+    def bifragmented(name, kind, data, gap, nested=None):
+        n = -(-len(data) // cs)
+        n1 = max(2, int(n * rng.uniform(0.3, 0.7)))
+        first = cursor[0]
+        write(first, data[:n1 * cs])
+        write(first + n1 + gap, data[n1 * cs:])
+        add(name, kind, data, f"bi-fragmented (gap {gap})", [[first, n1], [first + n1 + gap, n - n1]])
+        if nested:
+            nname, nkind, ndata = nested
+            contiguous(nname, nkind, ndata, at=first + n1 + 2)
+        cursor[0] += n + gap + int(rng.integers(3, 40))
+
+    contiguous("photo_a.jpg", "JPEG", synth_jpeg(21, 320, 240))
+    contiguous("logo.png", "PNG", _synth_png(22, 160, 120))
+    bifragmented("photo_b.jpg", "JPEG", synth_jpeg(23, 400, 300), 12)
+    bifragmented("photo_c.jpg", "JPEG", synth_jpeg(24, 480, 360), 40,
+                 nested=("archive.zip", "ZIP", _synth_zip(25, 2, 5000)))
+    bifragmented("chart.png", "PNG", _synth_png(26, 200, 150), 9)
+    bifragmented("backup.zip", "ZIP", _synth_zip(27, 4, 6000), 25)
+    contiguous("report.pdf", "PDF", _synth_pdf(30, 2))
+    bifragmented("manual.pdf", "PDF", _synth_pdf(31, 6, flate=True), 7)
+    bifragmented("notes.pdf", "PDF", _synth_pdf(32, 3), 11)
+    contiguous("bitmap.bmp", "BMP", _synth_bmp(28, 128, 96))
+    decoy = synth_jpeg(29, 320, 240)[:6000]
+    first = cursor[0]
+    write(first, decoy)
+    files.append({"path": "decoy_truncated.jpg", "type": "JPEG", "size": len(decoy), "sha256": hashlib.sha256(decoy).hexdigest(),
+                  "state": "not-recoverable", "scenario": "truncated, no footer", "fragments": [[first, 12]]})
+    with open(out_path, "wb") as f:
+        f.write(img)
+    truth = {"image": out_path, "kind": "raw", "cluster_size": cs, "files": files}
     with open(out_path + ".truth.json", "w", encoding="utf-8") as f:
         json.dump(truth, f, indent=2)
     return truth
