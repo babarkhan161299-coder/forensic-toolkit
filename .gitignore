@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+*.img
+recovered_demo/
+*.truth.json
