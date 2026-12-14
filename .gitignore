@@ -226,3 +226,5 @@ recovered_demo/
 *.truth.json
 carved_*/
 forgery_*/
+usbdemo/
+*.zip

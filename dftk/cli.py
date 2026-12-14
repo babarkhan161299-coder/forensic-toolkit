@@ -254,6 +254,105 @@ def cmd_forgery_control(args):
     return 0
 
 
+def _fmt_utc(dt, tz=0.0):
+    if dt is None:
+        return "-"
+    out = dt.strftime("%Y-%m-%d %H:%M:%S") + " UTC"
+    if tz:
+        from datetime import timedelta
+        out += f"  ({(dt + timedelta(hours=tz)).strftime('%H:%M:%S')} local, UTC{tz:+g})"
+    return out
+
+
+def cmd_mkusb(args):
+    t = testimage.make_usb_case(args.prefix, noise_events=args.noise, tz_hours=args.tz_offset)
+    print(f"Created {args.prefix}.img (the suspect's USB stick), {args.prefix}_events.xml ({t['events']} events) and {args.prefix}.truth.json")
+    print(f"Suspect device serial {t['suspect_device']}, local time zone UTC{args.tz_offset:+g}")
+    return 0
+
+
+def cmd_usb_log(args):
+    from . import usblog
+    r = usblog.analyze_file(args.log, args.remove_code, args.log_tz_offset)
+    print(f"Log file : {args.log}")
+    print(f"Events   : {r['events']} parsed in {r['parse_seconds']} s ({r['events_per_second']} events/s)")
+    print("Event IDs: " + ", ".join(f"{k}x{v}" for k, v in r["event_ids"].items()))
+    print(f"USB storage devices found: {len(r['devices'])}")
+    for d in r["devices"]:
+        print(f"\n  {d['vendor']} {d['product']}  rev {d['revision']}  serial {d['serial']}  ({d['events']} events)")
+        if d["orphan_removal"]:
+            print("     [NOTE] removal event but no connection event: the log starts after the device was plugged in")
+        for i, s in enumerate(d["sessions"], 1):
+            dur = f"{s['duration_s']:.0f} s" if s["duration_s"] is not None else "unknown"
+            print(f"     session {i}: connected {_fmt_utc(s['connected_utc'], args.tz_offset)}")
+            print(f"                disconnected {_fmt_utc(s['disconnected_utc'], args.tz_offset)}   duration {dur}   [{s['end_method']}]")
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(r, f, indent=2, default=str)
+        print(f"\nJSON report: {args.json}")
+    return 0
+
+
+def cmd_timeline(args):
+    from datetime import datetime, timedelta, timezone
+    from . import timeline, usblog
+    fs, _ = _open_fat(args)
+    with fs:
+        events = timeline.build_timeline(fs, args.tz_offset)
+        anomalies = timeline.find_anomalies(fs, args.tz_offset)
+    print(f"File system timeline: {len(events)} timestamp events, local time zone assumed UTC{args.tz_offset:+g}")
+    if args.csv:
+        import csv as _csv
+        with open(args.csv, "w", newline="", encoding="utf-8") as f:
+            w = _csv.writer(f)
+            w.writerow(["time_utc", "time_local", "kind", "path", "size", "deleted"])
+            for e in events:
+                w.writerow([e["time"].isoformat(), (e["time"] + timedelta(hours=args.tz_offset)).strftime("%Y-%m-%d %H:%M:%S"),
+                            e["kind"], e["path"], e["size"], e["deleted"]])
+        print(f"Full timeline written to {args.csv}")
+    print("\nTimestamp findings:")
+    for a in anomalies:
+        print(f"  [{a['kind']:22s}] {a['path']}{' (DELETED)' if a['deleted'] else ''}\n      {a['detail']}")
+    if not anomalies:
+        print("  none")
+    sessions, corr = [], []
+    if args.usb_log:
+        r = usblog.analyze_file(args.usb_log, args.remove_code, 0.0)
+        for d in r["devices"]:
+            for s in d["sessions"]:
+                sessions.append({**s, "vendor": d["vendor"], "product": d["product"], "serial": d["serial"]})
+        corr = timeline.correlate(events, sessions, args.tolerance)
+        print(f"\nUSB sessions in the log: {len(sessions)}")
+        for c in corr:
+            print(f"\n  {c['device']}\n    plugged in {_fmt_utc(c['connected_utc'], args.tz_offset)}"
+                  f"\n    removed    {_fmt_utc(c['disconnected_utc'], args.tz_offset)}")
+            if c["created"] or c["modified"]:
+                print(f"    FILES CREATED on this volume while the device was connected ({len(c['created'])}):")
+                for p, deleted in c["created"].items():
+                    print(f"       {p}{'   <- DELETED later' if deleted else ''}")
+                for p in c["modified"]:
+                    if p not in c["created"]:
+                        print(f"       (modified) {p}")
+            else:
+                print("    no file activity on this volume during the session")
+    else:
+        print("\nFirst timeline entries:")
+        for e in events[:args.limit]:
+            print(f"  {e['time']:%Y-%m-%d %H:%M:%S} UTC  {e['kind'][0].upper()}  {e['path']}{' (DELETED)' if e['deleted'] else ''}")
+    if args.truth:
+        with open(args.truth, encoding="utf-8") as f:
+            truth = json.load(f)
+        found = {p.rsplit("/", 1)[-1] for c in corr for p in c["created"]}
+        exp = set(truth["expected_created_in_session"])
+        copied = {a["path"].rsplit("/", 1)[-1] for a in anomalies if a["kind"] == "copied?"}
+        expc = set(truth["expected_copied"])
+        pr = lambda f_, e_: (round(len(f_ & e_) / len(f_), 3) if f_ else None, round(len(f_ & e_) / len(e_), 3) if e_ else None)
+        print("\nGround-truth evaluation:")
+        print(f"  files created during a USB session : found {sorted(found)}  precision/recall = {pr(found, exp)}")
+        print(f"  files flagged as copied             : found {sorted(copied)}  precision/recall = {pr(copied, expc)}")
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="dftk", description="Digital Forensics Toolkit")
     p.add_argument("--version", action="version", version=f"dftk {__version__}")
@@ -308,6 +407,32 @@ def build_parser():
     fc.add_argument("--out", default="forgery_control")
     fc.set_defaults(func=cmd_forgery_control)
 
+    mu = sub.add_parser("mkusb", help="create a USB case: USB stick image + Windows event log + ground truth")
+    mu.add_argument("prefix")
+    mu.add_argument("--noise", type=int, default=2000, help="number of unrelated log events")
+    mu.add_argument("--tz-offset", type=float, default=8.0, help="local time zone of the stick (hours from UTC)")
+    mu.set_defaults(func=cmd_mkusb)
+
+    ul = sub.add_parser("usb-log", help="USB connect/disconnect sessions from a DriverFrameworks event log (XML/CSV)")
+    ul.add_argument("log")
+    ul.add_argument("--remove-code", type=int, default=27, help="Pnp operation code that marks a removal (slide: 27)")
+    ul.add_argument("--log-tz-offset", type=float, default=0.0, help="time zone of CSV logs without a zone (hours from UTC)")
+    ul.add_argument("--tz-offset", type=float, default=0.0, help="also show local times for this zone")
+    ul.add_argument("--json")
+    ul.set_defaults(func=cmd_usb_log)
+
+    tl = sub.add_parser("timeline", help="MACE timeline of a FAT32 volume, timestamp findings, correlation with USB sessions")
+    tl.add_argument("image")
+    tl.add_argument("--partition", type=int, default=None)
+    tl.add_argument("--usb-log", help="event log (XML/CSV) to correlate with")
+    tl.add_argument("--tz-offset", type=float, default=0.0, help="local time zone of the file system (hours from UTC)")
+    tl.add_argument("--tolerance", type=int, default=120, help="seconds added around a session")
+    tl.add_argument("--remove-code", type=int, default=27)
+    tl.add_argument("--csv", help="write the complete timeline as CSV")
+    tl.add_argument("--limit", type=int, default=25)
+    tl.add_argument("--truth")
+    tl.set_defaults(func=cmd_timeline)
+
     fat = sub.add_parser("fat32", help="FAT32 analysis").add_subparsers(dest="fat_cmd", required=True)
     for name, fn, helptext in (("info", cmd_fat_info, "boot sector / FAT summary"),
                                ("ls", cmd_fat_ls, "list files incl. deleted"),
@@ -335,3 +460,8 @@ def main(argv=None):
     except FatError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 3
+    except Exception as e:
+        if e.__class__.__name__ == "LogError":
+            print(f"Error: {e}", file=sys.stderr)
+            return 4
+        raise

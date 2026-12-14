@@ -150,11 +150,13 @@ class Fat32ImageBuilder:
             out.append(e)
         return list(reversed(out)), raw
 
-    def _short_entry(self, raw11, attr, start, size, when):
-        cd, ct, fine = _dos_dt(when)
-        ad = cd
+    def _short_entry(self, raw11, attr, start, size, when, created=None, accessed=None):
+        """`when` is the last-modified time; created / accessed default to it."""
+        cd, ct, fine = _dos_dt(created or when)
+        wd, wt, _ = _dos_dt(when)
+        ad = _dos_dt(accessed or when)[0]
         return (raw11 + bytes([attr, 0, fine]) + struct.pack("<HHH", ct, cd, ad)
-                + struct.pack("<H", start >> 16) + struct.pack("<HH", ct, cd)
+                + struct.pack("<H", start >> 16) + struct.pack("<HH", wt, wd)
                 + struct.pack("<H", start & 0xFFFF) + struct.pack("<I", size))
 
     def mkdir(self, path, when):
@@ -173,7 +175,7 @@ class Fat32ImageBuilder:
         self._add_entries(parent, lfn + [self._short_entry(raw, 0x10, cl[0], 0, when)])
 
     # ---- files ------------------------------------------------------------
-    def create_file(self, path, data, when, scenario="active", gap=0):
+    def create_file(self, path, data, when, scenario="active", gap=0, created=None, accessed=None):
         parent = path.rsplit("/", 1)[0] if "/" in path else ""
         name = path.rsplit("/", 1)[-1]
         if parent:
@@ -191,7 +193,7 @@ class Fat32ImageBuilder:
         self.link(clusters)
         self._write_clusters(clusters, data)
         lfn, raw = self._names(parent, name)
-        idx = self._add_entries(parent, lfn + [self._short_entry(raw, 0x20, clusters[0], len(data), when)])
+        idx = self._add_entries(parent, lfn + [self._short_entry(raw, 0x20, clusters[0], len(data), when, created, accessed)])
         self.files[path] = {"dir": parent, "idx": idx, "clusters": clusters}
         self.truth.append({"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
                            "state": "active", "scenario": scenario, "start_cluster": clusters[0]})
@@ -464,5 +466,93 @@ def make_raw_image(out_path, seed=7, cluster_size=512, total_clusters=12000):
         f.write(img)
     truth = {"image": out_path, "kind": "raw", "cluster_size": cs, "files": files}
     with open(out_path + ".truth.json", "w", encoding="utf-8") as f:
+        json.dump(truth, f, indent=2)
+    return truth
+
+
+# ---- USB case: the workstation's event log + the USB stick that goes with it ------------------
+def _usb_event_xml(rec_id, t, eid, computer, instance, text):
+    from xml.sax.saxutils import escape
+    return (f"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>"
+            f"<Provider Name='Microsoft-Windows-DriverFrameworks-UserMode' Guid='{{2e35aaeb-857f-4beb-a418-2e6c0e54d988}}'/>"
+            f"<EventID>{eid}</EventID><Version>0</Version><Level>4</Level><Task>{eid // 100}</Task><Opcode>1</Opcode>"
+            f"<Keywords>0x8000000000000000</Keywords><TimeCreated SystemTime='{t.strftime('%Y-%m-%dT%H:%M:%S.%f')}0Z'/>"
+            f"<EventRecordID>{rec_id}</EventRecordID><Correlation/><Execution ProcessID='1180' ThreadID='4412'/>"
+            f"<Channel>Microsoft-Windows-DriverFrameworks-UserMode/Operational</Channel><Computer>{computer}</Computer>"
+            f"<Security UserID='S-1-5-19'/></System><UserData><InstanceId>{escape(instance)}</InstanceId></UserData>"
+            f"<RenderingInfo Culture='en-US'><Message>{escape(text)}</Message></RenderingInfo></Event>")
+
+
+def make_usb_case(prefix, noise_events=2000, seed=5, tz_hours=8):
+    """Create prefix.img (the suspect's USB stick, FAT32), prefix_events.xml (the workstation's
+    DriverFrameworks log, UTC) and prefix.truth.json. FAT times are local time (UTC + tz_hours)."""
+    import numpy as np
+    from datetime import timedelta
+    rng = np.random.default_rng(seed)
+    GUID = "{53f56307-b6bf-11d0-94f2-00a0c91efb8b}"
+
+    def inst(vendor, product, rev, serial):
+        return f"SWD\\WPDBUSENUM\\_??_USBSTOR#DISK&VEN_{vendor}&PROD_{product}&REV_{rev}#{serial}&0#{GUID}"
+
+    sandisk = inst("SANDISK", "ULTRA", "1.00", "4C530001191023112070")
+    kingston = inst("KINGSTON", "DATATRAVELER_3.0", "PMAP", "001CC0EC34A7F0A1")
+    z = lambda *a: datetime(*a)
+    sessions = [("SANDISK ULTRA", sandisk, z(2026, 11, 10, 9, 12, 14), z(2026, 11, 10, 9, 15, 42)),
+                ("KINGSTON DATATRAVELER 3.0", kingston, z(2026, 11, 18, 23, 41, 5), z(2026, 11, 18, 23, 52, 48)),
+                ("SANDISK ULTRA", sandisk, z(2026, 11, 19, 8, 30, 0), z(2026, 11, 19, 8, 41, 10))]
+    events, rec = [], [1000]
+
+    def add(t, eid, instance, text):
+        rec[0] += 1
+        events.append((t, _usb_event_xml(rec[0], t, eid, "WORKSTATION-07", instance, text)))
+
+    for name, instance, c, d in sessions:
+        add(c, 2003, instance, f"The UMDF Host Process ({{6a60bcf1-264a-4dcd-a30e-ac90419427c0}}) has been asked to load drivers for device {instance}.")
+        add(c + timedelta(milliseconds=40), 2010, instance, f"Loading drivers to control a newly discovered device {instance}.")
+        for k in range(3):
+            t = c + timedelta(seconds=1 + k)
+            add(t, 2100, instance, f"Received a Pnp or Power operation (22, {k}) for device {instance}.")
+            add(t, 2105, instance, f"Forwarded a Pnp or Power operation (22, {k}) to the lower driver for device {instance}.")
+            add(t, 2101, instance, f"Completed a Pnp or Power operation (22, {k}) for device {instance} with status 0x0.")
+        add(d, 2100, instance, f"Received a Pnp or Power operation (27, 1) for device {instance}.")
+        add(d + timedelta(milliseconds=800), 2102, instance, f"Forwarded a finished Pnp or Power operation (27, 1) to the lower driver for device {instance} with status 0x0.")
+    # an orphan removal (the log starts after the device was plugged in) and unrelated noise
+    other = inst("GENERIC", "FLASH_DISK", "8.07", "AA00000000000489")
+    add(z(2026, 11, 2, 14, 0, 1), 2102, other, f"Forwarded a finished Pnp or Power operation (27, 1) to the lower driver for device {other} with status 0x0.")
+    ids = (2004, 2006, 2100, 2101, 2105, 2106)
+    base = z(2026, 11, 1)
+    for i in range(noise_events):
+        t = base + timedelta(seconds=int(rng.integers(0, 30 * 86400)))
+        node = f"SWD\\DRIVERENUM\\HID#VID_046D&PID_C077#{int(rng.integers(1, 9))}&2F{int(rng.integers(0, 99)):02d}"
+        eid = int(ids[int(rng.integers(0, len(ids)))])
+        add(t, eid, node, f"Pnp or Power operation ({int(rng.integers(1, 26))}, 1) for device {node}.")
+    events.sort(key=lambda x: x[0])
+    with open(prefix + "_events.xml", "w", encoding="utf-8") as f:
+        f.write("\n".join(x[1] for x in events) + "\n")
+
+    # ---- the USB stick (Kingston), used on the night of 18/19 November; FAT times are local time
+    L = lambda *a: datetime(*a) + timedelta(hours=tz_hours)
+    b = Fat32ImageBuilder(label="KINGSTON")
+    mod = lambda *a: datetime(*a)
+    b.mkdir("backup", L(2026, 11, 18, 23, 43, 50))
+    files = [("backup/Poster.pdf", 20000, mod(2026, 9, 3, 11, 20, 0), L(2026, 11, 18, 23, 44, 10), True),
+             ("backup/battery_design_v3.docx", 26000, mod(2026, 10, 12, 16, 5, 44), L(2026, 11, 18, 23, 46, 32), True),
+             ("backup/supplier_list.xlsx", 14000, mod(2026, 10, 28, 9, 30, 2), L(2026, 11, 18, 23, 47, 55), True),
+             ("team_notes.txt", 3000, L(2026, 11, 18, 23, 48, 50), L(2026, 11, 18, 23, 49, 3), False),
+             ("holiday.jpg", 18000, mod(2026, 7, 2, 18, 10, 0), mod(2026, 7, 2, 18, 10, 0), False)]
+    for i, (path, n, m, c, deleted) in enumerate(files):
+        b.create_file(path, np.random.default_rng(100 + i).bytes(n), m, "usb-case", created=c, accessed=c)
+    for path, *_, deleted in files:
+        if deleted:
+            b.delete_file(path)
+    with open(prefix + ".img", "wb") as f:
+        f.write(b.finish())
+    truth = {"image": prefix + ".img", "partition_start_lba": b.part_start, "tz_offset_hours": tz_hours,
+             "suspect_device": "001CC0EC34A7F0A1",
+             "suspect_session_utc": [sessions[1][2].isoformat(), sessions[1][3].isoformat()],
+             "expected_created_in_session": sorted(p.rsplit("/", 1)[-1] for p, *_ in files if p != "holiday.jpg"),
+             "expected_copied": sorted(p.rsplit("/", 1)[-1] for p, n, m, c, d in files if c > m),
+             "deleted": sorted(p.rsplit("/", 1)[-1] for p, *_, d in files if d), "events": len(events)}
+    with open(prefix + ".truth.json", "w", encoding="utf-8") as f:
         json.dump(truth, f, indent=2)
     return truth
