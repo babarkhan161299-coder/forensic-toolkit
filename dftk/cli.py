@@ -186,6 +186,74 @@ def cmd_carve(args):
     return 0
 
 
+def _print_forgery(r):
+    h = r["header"]
+    print(f"\n=== {r['file']} ({h['size'][0]}x{h['size'][1]}) ===")
+    print(f"JPEG header : quality ~{h.get('estimated_quality')}, tables {h.get('quantization_tables')}, EXIF tags {len(h['exif_tags'])}, thumbnail {h['exif_thumbnail']}")
+    for lvl, msg in h["findings"]:
+        print(f"   [{lvl.upper():4s}] {msg}")
+    g = r["ghost"]
+    dips = ", ".join(f"q{q}({d})" for q, d in g["dips"][:4]) or "none"
+    print(f"Compression : earlier-save quality dips: {dips}  ({g['seconds']} s)")
+    if g["detected"]:
+        b = g["best"]
+        print(f"   [FOUND] anomalous region bbox {b['bbox']}, {b['blocks']} blocks, contrast {b['contrast']}x at q{b['quality']}")
+    else:
+        print("   no region with a different compression history")
+    for name, key in (("Copy-move SIFT", "copymove_sift"), ("Copy-move blocks", "copymove_blocks")):
+        c = r[key]
+        extra = f"{c.get('keypoints', c.get('blocks'))} {'keypoints' if 'keypoints' in c else 'blocks'}"
+        print(f"{name:12s}: {'DETECTED' if c['detected'] else 'nothing found'} ({extra}, {c['seconds']} s)")
+        for x in c["regions"]:
+            detail = (f"{x['inliers']} matches, scale {x['scale']}, rotation {x['rotation_deg']} deg, shift {x['shift_px']}"
+                      if "inliers" in x else f"{x['votes']} votes, shift {x['shift_px']}")
+            print(f"   [FOUND] region {x['region_a']} <-> {x['region_b']}  ({detail})")
+    if "evaluation" in r:
+        ev = r["evaluation"]
+        print("Ground truth: " + ", ".join(f"{k}={v}" for k, v in ev.items()))
+    print(f"VERDICT     : {r['verdict']}   (total {r['seconds']} s)")
+
+
+def cmd_forgery(args):
+    from . import forgery
+    os.makedirs(args.out, exist_ok=True)
+    report = []
+    for path in args.images:
+        if not os.path.exists(path):
+            raise FileNotFoundError(path)
+        r = forgery.analyze(path, reference=args.reference, original=args.original)
+        png = forgery.render_overlay(path, r, os.path.join(args.out, "forgery_" + os.path.splitext(os.path.basename(path))[0] + ".png"))
+        r.pop("_ghost_mask", None)
+        r["overlay"] = png
+        _print_forgery(r)
+        print(f"Overlay image: {png}")
+        report.append(r)
+    with open(os.path.join(args.out, "forgery_report.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, default=str)
+    print(f"\nJSON report: {os.path.join(args.out, 'forgery_report.json')}")
+    return 0
+
+
+def cmd_forgery_control(args):
+    """False-positive control: authentic re-saves of one original must not be reported as forgeries."""
+    from PIL import Image
+    from . import forgery
+    os.makedirs(args.out, exist_ok=True)
+    with Image.open(args.original) as f:
+        img = f.copy()
+    fp = 0
+    print(f"{'RE-SAVE':10s} {'GHOST':8s} {'SIFT':8s} {'BLOCKS':8s} VERDICT")
+    for q in [int(x) for x in args.qualities.split(",")]:
+        p = os.path.join(args.out, f"resave_q{q}.jpg")
+        img.save(p, "JPEG", quality=q)
+        r = forgery.analyze(p, original=args.original)
+        flagged = bool(r["evidence"])
+        fp += flagged
+        print(f"q{q:<9d} {str(r['ghost']['detected']):8s} {str(r['copymove_sift']['detected']):8s} {str(r['copymove_blocks']['detected']):8s} {r['verdict']}")
+    print(f"\nFalse positives: {fp} of {len(args.qualities.split(','))} authentic re-saves")
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="dftk", description="Digital Forensics Toolkit")
     p.add_argument("--version", action="version", version=f"dftk {__version__}")
@@ -226,6 +294,19 @@ def build_parser():
     cv.add_argument("--out", default="carved_files")
     cv.add_argument("--truth", metavar="TRUTH.json")
     cv.set_defaults(func=cmd_carve)
+
+    fg = sub.add_parser("forgery", help="image forgery detection (copy-move, compression history, JPEG header)")
+    fg.add_argument("images", nargs="+")
+    fg.add_argument("--original", help="untouched original: compares headers and measures localisation accuracy (IoU)")
+    fg.add_argument("--reference", help="reference file for the JPEG header comparison only")
+    fg.add_argument("--out", default="forgery_out")
+    fg.set_defaults(func=cmd_forgery)
+
+    fc = sub.add_parser("forgery-control", help="false-positive test on authentic re-saves of an original")
+    fc.add_argument("original")
+    fc.add_argument("--qualities", default="85,95")
+    fc.add_argument("--out", default="forgery_control")
+    fc.set_defaults(func=cmd_forgery_control)
 
     fat = sub.add_parser("fat32", help="FAT32 analysis").add_subparsers(dest="fat_cmd", required=True)
     for name, fn, helptext in (("info", cmd_fat_info, "boot sector / FAT summary"),

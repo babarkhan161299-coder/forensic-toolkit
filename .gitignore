@@ -225,3 +225,4 @@ __marimo__/
 recovered_demo/
 *.truth.json
 carved_*/
+forgery_*/
